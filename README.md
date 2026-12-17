@@ -82,7 +82,7 @@ Missing tools or absent hardware produce empty fields rather than aborting the r
 │       ├── hwcollect.sh     # Hardware inventory collector
 │       └── spejder-report.sh # Interactive HTTP reporter (posts to the applet)
 ├── server/
-│   └── spejder-server       # Ansible-node applet: HTTP ingest + onboarding TUI
+│   └── spejder-server.ps1   # Operator applet (pwsh Core): HTTP ingest + onboarding TUI
 ├── shared/
 │   └── locale.gen           # Single source of truth for locale generation
 │                            # (en_GB, da_DK, de_DE — everyone else can whistle)
@@ -198,22 +198,31 @@ No credentials: this is a plain HTTP POST on the internal onboarding network.
 
 ---
 
-## Onboarding (on the Ansible node)
+## Onboarding (operator host)
 
-`server/spejder-server` is a stdlib-only Python 3 applet with two modes. Start it
-by hand when you are ready to onboard hardware.
+`server/spejder-server.ps1` is a module-free **PowerShell Core** applet with two
+modes, run on the operator / build-environment host (macOS, Linux or Windows —
+pwsh Core is the one runtime the estate standardises on everywhere, so there is
+a single cross-platform script and no Python dependency). Start it by hand when
+you are ready to onboard hardware. It need not run on the boot server — only
+`onboard` touches the web root, and only when writing an autodeploy file.
 
 ```bash
 # 1. Receive inventory from the booted scouts:
-server/spejder-server serve
+pwsh server/spejder-server.ps1 serve
 # → listens on 0.0.0.0:8080, writes each POST to inventory/<MAC>.json (gitignored)
+# → -BindAddress / -Port / -InventoryDir override the defaults
 
 # 2. Classify and offer deployment (in another shell, or after Ctrl-C):
-server/spejder-server onboard --autodeploy-dir /path/to/bootstrap/web/autodeploy
+pwsh server/spejder-server.ps1 onboard -AutodeployDir /path/to/bootstrap/web/autodeploy
 # → lists each discovered node with vendor, CPU, NICs, disks, BMC
 # → suggests a profile (Proxmox VE / PBS / pfSense) from the facts
 # → C: write autodeploy/<MAC>.ipxe   P: print the stanza   R: remove it
 ```
+
+On Windows, `HttpListener` needs a one-time URL reservation for a non-loopback
+bind; the applet detects the `AccessDenied` case and prints the exact
+`netsh http add urlacl` line to run (or run the shell elevated).
 
 The boot menu (`bootstrap/web/menu.ipxe`) already chains
 `autodeploy/${mac:hexhyp}.ipxe` before falling through to the interactive menu,
