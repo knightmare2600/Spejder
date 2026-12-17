@@ -1,0 +1,43 @@
+#!/bin/sh
+# spejder-serial-present - serial-console presence guard for Spejder runtime
+# Version history:
+# 0.1.0 - Initial version
+#          Exits 0 only when the named serial port is backed by real UART hardware.
+#          Used as an ExecCondition= on serial-getty@ttyS0.service so a box booted
+#          with console=ttyS0 but no physical UART (e.g. a VMware VM) does not
+#          respawn agetty on a dead /dev/ttyS0 ("not a tty") in a loop.
+#
+# Usage: spejder-serial-present [ttySN]   (default: ttyS0)
+# Exit:  0 = real UART present, start the getty
+#        1 = no UART present / cannot tell, skip the getty (unit is skipped, not failed)
+
+set -eu
+
+port="${1:-ttyS0}"
+
+# Only the legacy 8250/16550 ports (ttyS*) are probed via /proc/tty/driver/serial,
+# where an absent port reports "uart:unknown". Any other port name (e.g. the arm
+# PL011 ttyAMA0, which is a real console whenever it is wired) is presumed present.
+case "$port" in
+  ttyS[0-9]*) ;;
+  *) exit 0 ;;
+esac
+
+num="${port#ttyS}"
+serial_tbl=/proc/tty/driver/serial
+[ -r "$serial_tbl" ] || exit 1
+
+# Lines look like:  "0: uart:16550A port:000003F8 irq:4 ..."  (present)
+#               or  "0: uart:unknown port:000003F8 irq:4"     (absent)
+awk -v n="$num" '
+  BEGIN { rc = 1 }
+  $1 == n":" {
+    for (i = 1; i <= NF; i++) {
+      if ($i ~ /^uart:/) {
+        split($i, a, ":")
+        rc = (a[2] != "unknown") ? 0 : 1
+      }
+    }
+  }
+  END { exit rc }
+' "$serial_tbl"

@@ -17,6 +17,9 @@ name: (Step 01) Build Provisioning Runtime
 #          publish extracted kernel binary in release; sudo tee for manifest write
 # 0.1.8 - Replace smbupload.sh with spejder-report.sh in overlay permissions step (SMB/DeployTools path retired in
 #          favour of the HTTP spejder-server ingest applet)
+# 0.1.9 - Stop statically enabling serial-getty@ttyS0 (systemd-getty-generator starts it from console=ttyS0 on real
+#          serial boxes); gate the getty on real UART hardware via spejder-serial-present ExecCondition so a VM with
+#          no serial port no longer respawns agetty on a dead /dev/ttyS0; chmod +x the new detector
 
 on:
   workflow_dispatch: {}
@@ -285,6 +288,7 @@ jobs:
         run: |
           sudo chmod +x rootfs/usr/local/bin/hwcollect.sh
           sudo chmod +x rootfs/usr/local/bin/spejder-report.sh
+          sudo chmod +x rootfs/usr/local/bin/spejder-serial-present
           sudo chmod +x rootfs/usr/local/bin/spejder-hostname.sh
           sudo chmod +x rootfs/usr/local/bin/spejder-keyboard.sh
           sudo chmod +x rootfs/etc/profile.d/spejder-keyboard.sh
@@ -393,7 +397,6 @@ jobs:
           sudo chroot rootfs systemctl enable systemd-networkd
           sudo chroot rootfs systemctl enable haveged
           sudo chroot rootfs systemctl enable hwcollect.service
-          sudo chroot rootfs systemctl enable serial-getty@ttyS0.service
           sudo chroot rootfs systemctl enable spejder-hostname.service
           sudo chroot rootfs systemctl set-default multi-user.target
           sudo chroot rootfs systemctl mask apt-daily.timer
