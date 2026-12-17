@@ -19,7 +19,7 @@
 #             into the boot web root's autodeploy/ directory, or remove one
 #             again when a box is finished.
 #
-# No external modules; .NET BCL only (System.Net.HttpListener, ConvertFrom-Json).
+# No external modules; .NET BCL only (System.Net.Sockets.TcpListener, ConvertFrom-Json).
 #
 # Nothing happens to a machine without the operator choosing it. There is no
 # autonomous handoff and no automatic cleanup: creating and removing autodeploy
@@ -35,6 +35,12 @@
 #          interface instead of all interfaces (-BindAddress '+'). Removed the
 #          Windows-specific URL-ACL messaging in favour of a generic bind-failure
 #          handler. -ListenIP is checked against this host's IPv4 addresses.
+# 0.4.0 - Replace HttpListener with a raw TcpListener socket + minimal HTTP
+#          reader/writer. HttpListener routes through Windows http.sys, which
+#          demands a URL-ACL reservation even on high ports (confirmed live:
+#          "Access is denied" binding an explicit LAN IP). A plain socket binds
+#          as an ordinary user on every OS. Honours Expect: 100-continue; the
+#          client's remote address now logs correctly.
 
 param(
   [Parameter(Position = 0)]
@@ -296,76 +302,137 @@ function Get-Classification {
 # serve mode
 ##############################################################################
 
-function Invoke-ServeRequest {
-  param($Context)
-  $req = $Context.Request
-  $path = $req.Url.AbsolutePath
+function Read-HttpRequest {
+  # Minimal HTTP/1.1 reader over a raw socket stream: request line, headers,
+  # then Content-Length bytes of body. Honours Expect: 100-continue. Enough for
+  # the scout's one GET and one POST; no chunked transfer is expected (the scout
+  # always sends Content-Length).
+  param($Stream)
+  $headerBytes = [System.Collections.Generic.List[byte]]::new()
+  $one = [byte[]]::new(1)
+  while ($true) {
+    $n = $Stream.Read($one, 0, 1)
+    if ($n -le 0) { break }
+    $headerBytes.Add($one[0])
+    $c = $headerBytes.Count
+    if ($c -ge 4 -and
+        $headerBytes[$c - 4] -eq 13 -and $headerBytes[$c - 3] -eq 10 -and
+        $headerBytes[$c - 2] -eq 13 -and $headerBytes[$c - 1] -eq 10) { break }
+  }
+  if ($headerBytes.Count -eq 0) { return $null }
 
-  if ($req.HttpMethod -eq 'GET') {
-    if ($path -eq '/' -or $path -eq '/health') {
-      Send-HttpText $Context 200 'spejder-server ready'
+  $lines = ([System.Text.Encoding]::ASCII.GetString($headerBytes.ToArray())) -split "`r`n"
+  $parts = $lines[0] -split '\s+'
+  $method = if ($parts.Count -ge 1) { $parts[0] } else { '' }
+  $path = if ($parts.Count -ge 2) { $parts[1] } else { '' }
+
+  $contentLength = 0
+  $expectContinue = $false
+  foreach ($line in $lines) {
+    if ($line -match '^(?i)content-length:\s*(\d+)') { $contentLength = [int]$Matches[1] }
+    elseif ($line -match '^(?i)expect:\s*100-continue') { $expectContinue = $true }
+  }
+
+  if ($contentLength -gt 16MB) {
+    return @{ Method = $method; Path = $path; Body = ''; ContentLength = $contentLength; TooBig = $true }
+  }
+
+  $body = ''
+  if ($contentLength -gt 0) {
+    if ($expectContinue) {
+      $cont = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 100 Continue`r`n`r`n")
+      $Stream.Write($cont, 0, $cont.Length)
+      $Stream.Flush()
+    }
+    $bodyBytes = [byte[]]::new($contentLength)
+    $read = 0
+    while ($read -lt $contentLength) {
+      $n = $Stream.Read($bodyBytes, $read, $contentLength - $read)
+      if ($n -le 0) { break }
+      $read += $n
+    }
+    $body = [System.Text.Encoding]::UTF8.GetString($bodyBytes, 0, $read)
+  }
+  return @{ Method = $method; Path = $path; Body = $body; ContentLength = $contentLength; TooBig = $false }
+}
+
+function Send-HttpResponse {
+  param($Stream, [int]$Code, [string]$Reason, [string]$Text)
+  $body = [System.Text.Encoding]::UTF8.GetBytes($Text + "`n")
+  $head = "HTTP/1.1 $Code $Reason`r`n" +
+          "Content-Type: text/plain; charset=utf-8`r`n" +
+          "Content-Length: $($body.Length)`r`n" +
+          "Connection: close`r`n`r`n"
+  $headBytes = [System.Text.Encoding]::ASCII.GetBytes($head)
+  $Stream.Write($headBytes, 0, $headBytes.Length)
+  $Stream.Write($body, 0, $body.Length)
+  $Stream.Flush()
+}
+
+function Invoke-ServeClient {
+  param($Client)
+  $remote = $Client.Client.RemoteEndPoint.Address
+  $stream = $Client.GetStream()
+  $stream.ReadTimeout = 10000
+
+  $req = Read-HttpRequest $stream
+  if ($null -eq $req) { return }
+
+  if ($req.TooBig) {
+    Send-HttpResponse $stream 400 'Bad Request' 'missing or oversized body'
+    return
+  }
+
+  if ($req.Method -eq 'GET') {
+    if ($req.Path -eq '/' -or $req.Path -eq '/health') {
+      Send-HttpResponse $stream 200 'OK' 'spejder-server ready'
     }
     else {
-      Send-HttpText $Context 404 'not found'
+      Send-HttpResponse $stream 404 'Not Found' 'not found'
     }
     return
   }
 
-  if ($req.HttpMethod -ne 'POST') {
-    Send-HttpText $Context 405 'method not allowed'
+  if ($req.Method -ne 'POST') {
+    Send-HttpResponse $stream 405 'Method Not Allowed' 'method not allowed'
     return
   }
 
-  if ($path -ne '/inventory') {
-    Send-HttpText $Context 404 'post inventory JSON to /inventory'
+  if ($req.Path -ne '/inventory') {
+    Send-HttpResponse $stream 404 'Not Found' 'post inventory JSON to /inventory'
     return
   }
 
-  $len = $req.ContentLength64
-  if ($len -le 0 -or $len -gt 16MB) {
-    Send-HttpText $Context 400 'missing or oversized body'
+  if ($req.ContentLength -le 0) {
+    Send-HttpResponse $stream 400 'Bad Request' 'missing or oversized body'
     return
   }
-
-  $reader = [System.IO.StreamReader]::new($req.InputStream, [System.Text.Encoding]::UTF8)
-  $raw = $reader.ReadToEnd()
-  $reader.Close()
 
   try {
-    $facts = $raw | ConvertFrom-Json -ErrorAction Stop
+    $facts = $req.Body | ConvertFrom-Json -ErrorAction Stop
   }
   catch {
-    Send-HttpText $Context 400 'body is not valid JSON'
-    Write-Notice "Rejected non-JSON POST from $($req.RemoteEndPoint.Address)"
+    Send-HttpResponse $stream 400 'Bad Request' 'body is not valid JSON'
+    Write-Notice "Rejected non-JSON POST from $remote"
     return
   }
 
   $mac = Get-SafeMac $facts.primary_mac
   if (-not $mac) {
-    Send-HttpText $Context 400 'JSON has no valid primary_mac'
-    Write-Notice "Rejected POST with no valid MAC from $($req.RemoteEndPoint.Address)"
+    Send-HttpResponse $stream 400 'Bad Request' 'JSON has no valid primary_mac'
+    Write-Notice "Rejected POST with no valid MAC from $remote"
     return
   }
 
   $dest = Join-Path $InventoryDir "$mac.json"
   $tmp = "$dest.tmp"
   # Write the validated raw body (faithful to the wire) atomically via rename.
-  Set-Content -LiteralPath $tmp -Value $raw -Encoding utf8NoBOM -NoNewline
+  Set-Content -LiteralPath $tmp -Value $req.Body -Encoding utf8NoBOM -NoNewline
   Move-Item -LiteralPath $tmp -Destination $dest -Force
 
-  Send-HttpText $Context 200 "stored $mac.json"
+  Send-HttpResponse $stream 200 'OK' "stored $mac.json"
   $hostName = if ($facts.hostname) { $facts.hostname } else { '?' }
-  Write-Ok "Received inventory from $($req.RemoteEndPoint.Address) -> $mac.json  (hostname: $hostName)"
-}
-
-function Send-HttpText {
-  param($Context, [int]$Code, [string]$Text)
-  $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text + "`n")
-  $Context.Response.StatusCode = $Code
-  $Context.Response.ContentType = 'text/plain; charset=utf-8'
-  $Context.Response.ContentLength64 = $bytes.Length
-  $Context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
-  $Context.Response.OutputStream.Close()
+  Write-Ok "Received inventory from $remote -> $mac.json  (hostname: $hostName)"
 }
 
 function Get-LocalIPv4Map {
@@ -402,36 +469,46 @@ function Invoke-Serve {
 
   $iface = $local[$ListenIP]
   New-Item -ItemType Directory -Path $InventoryDir -Force | Out-Null
-  $prefix = "http://${ListenIP}:$Port/"
 
-  $listener = [System.Net.HttpListener]::new()
-  $listener.Prefixes.Add($prefix)
+  # Plain TCP socket - deliberately NOT HttpListener, which routes through the
+  # Windows http.sys broker and demands a URL-ACL reservation even on high
+  # ports. A socket on 8080 binds as an ordinary user on every OS, no ceremony.
+  $ipObj = [System.Net.IPAddress]::Parse($ListenIP)
+  $listener = [System.Net.Sockets.TcpListener]::new($ipObj, $Port)
   try {
     $listener.Start()
   }
   catch {
-    Write-Err "Could not bind $prefix"
+    Write-Err "Could not bind ${ListenIP}:$Port"
     Write-Err $_.Exception.Message
-    Write-Err 'Check the IP is local, the port is free, and you may bind it.'
+    Write-Err 'Check the IP is local and the port is free.'
     return
   }
 
-  Write-Info "Inventory ingest listening on ${prefix}inventory  (interface: $iface)"
+  Write-Info "Inventory ingest listening on http://${ListenIP}:$Port/inventory  (interface: $iface)"
   Write-Info "Writing to $InventoryDir/"
   Write-Info 'Scouts: run spejder-report.sh on each booted box and point it here.'
   Write-Info 'Press Ctrl-C to stop when onboarding is done.'
 
   try {
-    while ($listener.IsListening) {
-      # Async get with a short wait so Ctrl-C is handled between iterations.
-      $task = $listener.GetContextAsync()
+    while ($true) {
+      # Async accept with a short wait so Ctrl-C is handled between iterations.
+      $task = $listener.AcceptTcpClientAsync()
       while (-not $task.Wait(500)) { }
-      Invoke-ServeRequest $task.Result
+      $client = $task.Result
+      try {
+        Invoke-ServeClient $client
+      }
+      catch {
+        Write-Notice "Request error: $($_.Exception.Message)"
+      }
+      finally {
+        $client.Close()
+      }
     }
   }
   finally {
     $listener.Stop()
-    $listener.Close()
     Write-Host ''
     Write-Ok 'Ingest stopped.'
   }

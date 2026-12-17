@@ -11,6 +11,7 @@
 #
 # Version history:
 # 0.1.0 - Initial version. Replaces smbupload.sh / the CIFS DeployTools path.
+# 0.1.1 - Disable curl Expect: 100-continue to avoid a round-trip stall
 set -euo pipefail
 
 # Solarized dark palette - chosen for deuteranopes (red/green colourblind)
@@ -124,6 +125,7 @@ for f in "${OUTDIR}"/*.json; do
     --max-time 30 \
     -X POST \
     -H "Content-Type: application/json" \
+    -H "Expect:" \
     --data-binary "@${f}" \
     "${BASE}/inventory" 2>/dev/null || echo "000")"
   if [ "${HTTP_CODE}" = "200" ]; then
