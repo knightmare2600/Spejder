@@ -41,6 +41,8 @@
 #          "Access is denied" binding an explicit LAN IP). A plain socket binds
 #          as an ordinary user on every OS. Honours Expect: 100-continue; the
 #          client's remote address now logs correctly.
+# 0.4.1 - Cosmetic: drop the stray trailing slash from the "Writing to" startup
+#          line so the displayed path is not mixed-separator on Windows.
 
 param(
   [Parameter(Position = 0)]
@@ -486,7 +488,7 @@ function Invoke-Serve {
   }
 
   Write-Info "Inventory ingest listening on http://${ListenIP}:$Port/inventory  (interface: $iface)"
-  Write-Info "Writing to $InventoryDir/"
+  Write-Info "Writing to $InventoryDir"
   Write-Info 'Scouts: run spejder-report.sh on each booted box and point it here.'
   Write-Info 'Press Ctrl-C to stop when onboarding is done.'
 
