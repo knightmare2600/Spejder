@@ -31,13 +31,19 @@
 #          the estate's cross-platform pwsh build environment. Behaviour,
 #          classification heuristic and iPXE stanzas unchanged. Windows
 #          HttpListener URL-ACL guidance added.
+# 0.3.0 - serve now requires -ListenIP and binds a single validated local
+#          interface instead of all interfaces (-BindAddress '+'). Removed the
+#          Windows-specific URL-ACL messaging in favour of a generic bind-failure
+#          handler. -ListenIP is checked against this host's IPv4 addresses.
 
 param(
   [Parameter(Position = 0)]
   [ValidateSet('serve', 'onboard')]
   [string]$Mode,
 
-  [string]$BindAddress = '+',
+  # serve: the local IPv4 to listen on. Required, and validated against this
+  # host's interfaces - the ingestor binds one interface, never all of them.
+  [string]$ListenIP,
   [int]$Port = 8080,
   [string]$InventoryDir,
   [string]$AutodeployDir
@@ -362,30 +368,55 @@ function Send-HttpText {
   $Context.Response.OutputStream.Close()
 }
 
+function Get-LocalIPv4Map {
+  # Returns an ordered map of local IPv4 address -> interface name, for every
+  # interface that is Up. Used to validate -ListenIP and to name the interface.
+  $map = [ordered]@{}
+  foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+    if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+    foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+      if ($ua.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $map[$ua.Address.ToString()] = $nic.Name
+      }
+    }
+  }
+  return $map
+}
+
 function Invoke-Serve {
+  $local = Get-LocalIPv4Map
+
+  if (-not $ListenIP) {
+    Write-Err 'serve requires -ListenIP <address> - the local IPv4 to listen on.'
+    Write-Err 'Available local IPv4 addresses on this host:'
+    foreach ($kv in $local.GetEnumerator()) { Write-Err "  $($kv.Key)  ($($kv.Value))" }
+    return
+  }
+
+  if (-not $local.Contains($ListenIP)) {
+    Write-Err "$ListenIP is not a local IPv4 address on this host."
+    Write-Err 'Available local IPv4 addresses:'
+    foreach ($kv in $local.GetEnumerator()) { Write-Err "  $($kv.Key)  ($($kv.Value))" }
+    return
+  }
+
+  $iface = $local[$ListenIP]
   New-Item -ItemType Directory -Path $InventoryDir -Force | Out-Null
-  $prefix = "http://${BindAddress}:$Port/"
+  $prefix = "http://${ListenIP}:$Port/"
 
   $listener = [System.Net.HttpListener]::new()
   $listener.Prefixes.Add($prefix)
   try {
     $listener.Start()
   }
-  catch [System.Net.HttpListenerException] {
+  catch {
     Write-Err "Could not bind $prefix"
-    if ($IsWindows) {
-      Write-Err 'On Windows, HttpListener needs a one-time URL reservation.'
-      Write-Err 'Run this once in an elevated prompt, then retry:'
-      Write-Err "  netsh http add urlacl url=$prefix user=$env:USERNAME"
-      Write-Err 'or start this shell as Administrator.'
-    }
-    else {
-      Write-Err $_.Exception.Message
-    }
+    Write-Err $_.Exception.Message
+    Write-Err 'Check the IP is local, the port is free, and you may bind it.'
     return
   }
 
-  Write-Info "Inventory ingest listening on http://${BindAddress}:$Port/inventory"
+  Write-Info "Inventory ingest listening on ${prefix}inventory  (interface: $iface)"
   Write-Info "Writing to $InventoryDir/"
   Write-Info 'Scouts: run spejder-report.sh on each booted box and point it here.'
   Write-Info 'Press Ctrl-C to stop when onboarding is done.'
@@ -569,7 +600,7 @@ switch ($Mode) {
   default {
     Write-Host 'Usage: spejder-server.ps1 <serve|onboard> [options]'
     Write-Host ''
-    Write-Host '  serve    [-BindAddress +] [-Port 8080] [-InventoryDir <path>]'
+    Write-Host '  serve    -ListenIP <addr> [-Port 8080] [-InventoryDir <path>]'
     Write-Host '  onboard  [-InventoryDir <path>] [-AutodeployDir <path>]'
     exit 2
   }

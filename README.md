@@ -209,9 +209,12 @@ you are ready to onboard hardware. It need not run on the boot server — only
 
 ```bash
 # 1. Receive inventory from the booted scouts:
-pwsh server/spejder-server.ps1 serve
-# → listens on 0.0.0.0:8080, writes each POST to inventory/<MAC>.json (gitignored)
-# → -BindAddress / -Port / -InventoryDir override the defaults
+pwsh server/spejder-server.ps1 serve -ListenIP 192.168.139.20
+# → -ListenIP is required and must be a local IPv4; the applet validates it
+#   against this host's interfaces and binds that one interface only (not all).
+#   Run with no -ListenIP to list the available addresses and their interfaces.
+# → listens on <ip>:8080, writes each POST to inventory/<MAC>.json (gitignored)
+# → -Port / -InventoryDir override the defaults
 
 # 2. Classify and offer deployment (in another shell, or after Ctrl-C):
 pwsh server/spejder-server.ps1 onboard -AutodeployDir /path/to/bootstrap/web/autodeploy
@@ -219,10 +222,6 @@ pwsh server/spejder-server.ps1 onboard -AutodeployDir /path/to/bootstrap/web/aut
 # → suggests a profile (Proxmox VE / PBS / pfSense) from the facts
 # → C: write autodeploy/<MAC>.ipxe   P: print the stanza   R: remove it
 ```
-
-On Windows, `HttpListener` needs a one-time URL reservation for a non-loopback
-bind; the applet detects the `AccessDenied` case and prints the exact
-`netsh http add urlacl` line to run (or run the shell elevated).
 
 The boot menu (`bootstrap/web/menu.ipxe`) already chains
 `autodeploy/${mac:hexhyp}.ipxe` before falling through to the interactive menu,
