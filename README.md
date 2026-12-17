@@ -223,6 +223,16 @@ pwsh server/spejder-server.ps1 onboard -AutodeployDir /path/to/bootstrap/web/aut
 # → C: write autodeploy/<MAC>.ipxe   P: print the stanza   R: remove it
 ```
 
+**`-AutodeployDir` must point at the web-served `autodeploy/` directory**, i.e. the
+one under the same web root `menu.ipxe`'s `${boot-url}` serves — otherwise a written
+file is not reachable by the booting box and nothing deploys. The default
+(`<script dir>/autodeploy`) is only correct when the applet runs from inside that
+web root; when onboarding from elsewhere, pass the path explicitly. The canonical
+boot-server layout is the `example_music_infra` repo
+(<https://github.com/knightmare2600/example_music_infra>): the script sits in
+`bootstrap/`, the web root is `bootstrap/web/`, and the target is
+`bootstrap/web/autodeploy/`.
+
 The boot menu (`bootstrap/web/menu.ipxe`) already chains
 `autodeploy/${mac:hexhyp}.ipxe` before falling through to the interactive menu,
 so a written file deploys that one box on its next PXE boot and no other. The
