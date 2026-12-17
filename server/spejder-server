@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+# spejder-server - Ingest + onboarding applet for the Spejder provisioning runtime
+#
+# Runs ON THE ANSIBLE NODE, started by hand by the technician when onboarding
+# hardware. Two modes:
+#
+#   serve     Receive hardware inventory JSON posted by booted Spejder scouts
+#             and drop each as inventory/<MAC>.json in the repo (gitignored).
+#
+#   onboard   Plain-ANSI text UI: list received inventory, classify each node,
+#             and OFFER to write (or print) a per-MAC iPXE autodeploy stanza
+#             into the boot web root's autodeploy/ directory, or remove one
+#             again when a box is finished.
+#
+# Stdlib only - no pip dependencies, by deliberate policy.
+#
+# Nothing happens to a machine without the operator choosing it. There is no
+# autonomous handoff and no automatic cleanup: creating and removing autodeploy
+# files are both explicit menu actions.
+#
+# Version history:
+# 0.1.0 - Initial version. serve (HTTP ingest) + onboard (classify/offer) modes.
+#          Replaces the former SMB/DeployTools upload path.
+
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+##############################################################################
+# Solarized dark palette - chosen for deuteranopes (red/green colourblind),
+# matching hwcollect.sh / the former smbupload.sh exactly.
+##############################################################################
+CY = "\033[38;5;37m"   # Cyan   - information
+GR = "\033[38;5;64m"   # Green  - success / ok
+YL = "\033[38;5;136m"  # Yellow - warning / prompt
+OR = "\033[38;5;166m"  # Orange - non-fatal notice
+RD = "\033[38;5;160m"  # Red    - error / fatal
+BO = "\033[1m"         # Bold
+RS = "\033[0m"         # Reset
+
+
+def info(msg):
+  print(f"{CY}[INFO]{RS}    {msg}")
+
+
+def ok(msg):
+  print(f"{GR}[OK]{RS}      {msg}")
+
+
+def warn(msg):
+  print(f"{YL}[WARN]{RS}    {msg}")
+
+
+def notice(msg):
+  print(f"{OR}[NOTICE]{RS}  {msg}")
+
+
+def err(msg):
+  print(f"{RD}[ERROR]{RS}   {msg}", file=sys.stderr)
+
+
+# A MAC in hexhyp form (00-0c-29-be-ef-69) and nothing else - this is both the
+# inventory filename stem and the ${mac:hexhyp} the boot menu chains on.
+MAC_RE = re.compile(r"^[0-9a-f]{2}(-[0-9a-f]{2}){5}$")
+
+
+def safe_mac(raw):
+  """Return a validated hexhyp MAC, or None. Guards the filesystem path."""
+  if not raw:
+    return None
+  mac = raw.strip().lower().replace(":", "-")
+  return mac if MAC_RE.match(mac) else None
+
+
+##############################################################################
+# Autodeploy stanza templates
+#
+# Copied verbatim from example_music_infra bootstrap/web/menu.ipxe so the logic
+# is not reinvented. menu.ipxe sets ${boot-url}, ${arch} and ${site-prefix}
+# before it chains autodeploy/${mac:hexhyp}.ipxe (line ~553), and the chained
+# script inherits that variable scope - so these stanzas use them directly.
+#
+# Each profile is a function returning the iPXE body (without the header, which
+# is added by write_autodeploy / print_stanza).
+##############################################################################
+
+def stanza_klargoring():
+  # Projekt klargoring - custom live Proxmox VE installer. confirm-wipe
+  # no-reboot: wipes without prompting, then HALTS (no reinstall loop).
+  return (
+    "iseq ${arch} arm64 && goto arm64 || goto amd64\n"
+    "\n"
+    ":amd64\n"
+    "kernel ${boot-url}/proxmox/klargoring/amd64/vmlinuz "
+    "toml_url=${boot-url}/proxmox/${site-prefix}-answer.toml "
+    "toml_url_degraded=${boot-url}/proxmox/${site-prefix}-degraded.toml "
+    "confirm-wipe no-reboot\n"
+    "initrd ${boot-url}/proxmox/klargoring/amd64/installer-initrd.img\n"
+    "boot\n"
+    "\n"
+    ":arm64\n"
+    "kernel ${boot-url}/proxmox/klargoring/arm64/vmlinuz-arm64 "
+    "toml_url=${boot-url}/proxmox/${site-prefix}-answer.toml "
+    "toml_url_degraded=${boot-url}/proxmox/${site-prefix}-degraded.toml "
+    "confirm-wipe no-reboot\n"
+    "initrd ${boot-url}/proxmox/klargoring/arm64/installer-initrd-arm64.img\n"
+    "boot\n"
+  )
+
+
+def stanza_saekkevogn():
+  # Projekt Saekkevogn - custom live Proxmox Backup Server installer.
+  return (
+    "iseq ${arch} arm64 && goto arm64 || goto amd64\n"
+    "\n"
+    ":amd64\n"
+    "kernel ${boot-url}/proxmox/saekkevogn/amd64/vmlinuz "
+    "toml_url=${boot-url}/proxmox/${site-prefix}-answer.toml "
+    "toml_url_degraded=${boot-url}/proxmox/${site-prefix}-degraded.toml "
+    "confirm-wipe no-reboot\n"
+    "initrd ${boot-url}/proxmox/saekkevogn/amd64/installer-initrd.img\n"
+    "boot\n"
+    "\n"
+    ":arm64\n"
+    "kernel ${boot-url}/proxmox/saekkevogn/arm64/vmlinuz-arm64 "
+    "toml_url=${boot-url}/proxmox/${site-prefix}-answer.toml "
+    "toml_url_degraded=${boot-url}/proxmox/${site-prefix}-degraded.toml "
+    "confirm-wipe no-reboot\n"
+    "initrd ${boot-url}/proxmox/saekkevogn/arm64/installer-initrd-arm64.img\n"
+    "boot\n"
+  )
+
+
+def stanza_pfsense():
+  # pfSense CE - amd64 UEFI only, custom HTTP boot (sanboot the boot.iso).
+  return (
+    "iseq ${arch} arm64 && echo pfSense is amd64 only && sleep 5 && exit ||\n"
+    "sanboot --no-describe ${boot-url}/pfsense/2.7.2-CE/boot.iso || exit\n"
+  )
+
+
+def stanza_localboot():
+  # Boot the local disk - the second-boot target once a box is installed.
+  return "sanboot --no-describe --drive 0x80 || exit\n"
+
+
+PROFILES = {
+  "klargoring": ("Proxmox VE   (Projekt klargoring)", stanza_klargoring),
+  "saekkevogn": ("Proxmox Backup Server (Projekt Saekkevogn)", stanza_saekkevogn),
+  "pfsense":    ("pfSense CE 2.7.2", stanza_pfsense),
+  "localboot":  ("Boot local disk (installed box)", stanza_localboot),
+}
+
+
+def autodeploy_body(mac, profile_key):
+  label = PROFILES[profile_key][0]
+  body = PROFILES[profile_key][1]()
+  stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  header = (
+    "#!ipxe\n"
+    f"# Spejder autodeploy - MAC {mac} - profile: {label}\n"
+    f"# Generated {stamp} by spejder-server.\n"
+    "# Chained from menu.ipxe (autodeploy/${mac:hexhyp}.ipxe); inherits\n"
+    "# ${boot-url} ${arch} ${site-prefix}. REMOVE this file once the box is\n"
+    "# installed, or it will redeploy on the next PXE boot.\n"
+    "\n"
+  )
+  return header + body
+
+
+##############################################################################
+# Inventory parsing + classification
+#
+# Defensive throughout - hwcollect emits empty fields for absent hardware or
+# missing tools rather than aborting, so every accessor tolerates missing data.
+##############################################################################
+
+def dmi_field(dmidecode_text, section, key):
+  """Pull 'key: value' from a dmidecode section header block. Best effort."""
+  in_section = False
+  for line in dmidecode_text.splitlines():
+    if line and not line.startswith(("\t", " ")):
+      in_section = section.lower() in line.lower()
+      continue
+    if in_section:
+      stripped = line.strip()
+      if stripped.lower().startswith(key.lower() + ":"):
+        return stripped.split(":", 1)[1].strip()
+  return ""
+
+
+def count_nics(facts):
+  """Count non-loopback interfaces with a MAC, from ip -j addr output."""
+  net = facts.get("network")
+  if not isinstance(net, list):
+    return 0
+  n = 0
+  for iface in net:
+    if not isinstance(iface, dict):
+      continue
+    if iface.get("link_type") == "loopback":
+      continue
+    if iface.get("address"):
+      n += 1
+  return n
+
+
+def disk_summary(facts):
+  """Return (disk_count, total_bytes) from lsblk -J output."""
+  bd = facts.get("blockdevices")
+  devices = bd.get("blockdevices") if isinstance(bd, dict) else None
+  if not isinstance(devices, list):
+    return (0, 0)
+  count = 0
+  total = 0
+  for dev in devices:
+    if not isinstance(dev, dict) or dev.get("type") != "disk":
+      continue
+    count += 1
+    size = dev.get("size")
+    if isinstance(size, (int, float)):
+      total += int(size)
+    elif isinstance(size, str):
+      total += parse_size(size)
+  return (count, total)
+
+
+def parse_size(s):
+  """Parse a human lsblk size like '1.8T' / '512G' into bytes. Best effort."""
+  s = s.strip()
+  mult = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
+  if s and s[-1] in mult:
+    try:
+      return int(float(s[:-1]) * mult[s[-1]])
+    except ValueError:
+      return 0
+  try:
+    return int(s)
+  except ValueError:
+    return 0
+
+
+def human_bytes(n):
+  for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+    if n < 1024 or unit == "PiB":
+      return f"{n:.0f} {unit}" if unit == "B" else f"{n/1:.0f} {unit}"
+    n /= 1024
+  return f"{n:.0f} PiB"
+
+
+def human_tb(total_bytes):
+  tb = total_bytes / (1024**4)
+  if tb >= 1:
+    return f"{tb:.1f} TiB"
+  gb = total_bytes / (1024**3)
+  return f"{gb:.0f} GiB"
+
+
+def summarise(facts):
+  """Build a flat dict of the facts the operator and classifier care about."""
+  dmi = facts.get("dmidecode", "") or ""
+  nics = count_nics(facts)
+  disk_count, disk_bytes = disk_summary(facts)
+  return {
+    "hostname": facts.get("hostname", "") or "",
+    "mac": facts.get("primary_mac", "") or "",
+    "ip": facts.get("primary_ip", "") or "",
+    "vendor": dmi_field(dmi, "System Information", "Manufacturer"),
+    "product": dmi_field(dmi, "System Information", "Product Name"),
+    "serial": dmi_field(dmi, "System Information", "Serial Number"),
+    "cpu": dmi_field(dmi, "Processor Information", "Version"),
+    "bmc": bool((facts.get("ipmi_fru", "") or "").strip()),
+    "nics": nics,
+    "disk_count": disk_count,
+    "disk_bytes": disk_bytes,
+  }
+
+
+def classify(summary):
+  """Suggest a profile. Transparent heuristic; the operator always overrides.
+
+  Returns (profile_key_or_None, human_readable_reason).
+  """
+  bmc = summary["bmc"]
+  nics = summary["nics"]
+  disks = summary["disk_count"]
+  tb = summary["disk_bytes"] / (1024**4)
+
+  # Lots of capacity across several spindles, with a BMC -> backup target.
+  if bmc and disks >= 4 and tb >= 20:
+    return ("saekkevogn", f"BMC present, {disks} disks, {tb:.0f} TiB total "
+                          "- bulk capacity suits a backup server")
+  # Server-class box with management + redundant storage -> hypervisor.
+  if bmc and disks >= 2:
+    return ("klargoring", f"BMC present, {disks} disks - server-class, "
+                          "suits a Proxmox VE hypervisor")
+  # Small multi-NIC box, no management controller -> edge firewall.
+  if not bmc and nics >= 2 and tb < 2:
+    return ("pfsense", f"No BMC, {nics} NICs, modest storage "
+                       "- suits an edge firewall")
+  return (None, "No strong match - choose a profile by hand")
+
+
+##############################################################################
+# serve mode
+##############################################################################
+
+def make_handler(inventory_dir):
+
+  class Handler(BaseHTTPRequestHandler):
+    server_version = "spejder-server/0.1.0"
+
+    def _send(self, code, text):
+      body = (text + "\n").encode("utf-8")
+      self.send_response(code)
+      self.send_header("Content-Type", "text/plain; charset=utf-8")
+      self.send_header("Content-Length", str(len(body)))
+      self.end_headers()
+      self.wfile.write(body)
+
+    def do_GET(self):
+      # Lets a scout (or the operator) test reachability before posting.
+      if self.path in ("/", "/health"):
+        self._send(200, "spejder-server ready")
+      else:
+        self._send(404, "not found")
+
+    def do_POST(self):
+      if self.path != "/inventory":
+        self._send(404, "post inventory JSON to /inventory")
+        return
+      try:
+        length = int(self.headers.get("Content-Length", 0))
+      except ValueError:
+        length = 0
+      if length <= 0 or length > 16 * 1024 * 1024:
+        self._send(400, "missing or oversized body")
+        return
+      raw = self.rfile.read(length)
+      try:
+        facts = json.loads(raw)
+      except (json.JSONDecodeError, UnicodeDecodeError):
+        self._send(400, "body is not valid JSON")
+        notice(f"Rejected non-JSON POST from {self.client_address[0]}")
+        return
+      mac = safe_mac(facts.get("primary_mac") if isinstance(facts, dict) else None)
+      if not mac:
+        self._send(400, "JSON has no valid primary_mac")
+        notice(f"Rejected POST with no valid MAC from {self.client_address[0]}")
+        return
+      dest = os.path.join(inventory_dir, f"{mac}.json")
+      # Re-serialise rather than echo the raw bytes back to disk: guarantees
+      # well-formed, pretty JSON and strips anything odd in the wire framing.
+      tmp = dest + ".tmp"
+      with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(facts, fh, indent=2, sort_keys=True)
+      os.replace(tmp, dest)
+      self._send(200, f"stored {mac}.json")
+      host = (facts.get("hostname") or "?") if isinstance(facts, dict) else "?"
+      ok(f"Received inventory from {self.client_address[0]} "
+         f"-> {mac}.json  (hostname: {host})")
+
+    def log_message(self, fmt, *args):
+      # Silence the default stderr access log; we log meaningful events above.
+      pass
+
+  return Handler
+
+
+def cmd_serve(args):
+  os.makedirs(args.inventory_dir, exist_ok=True)
+  handler = make_handler(os.path.abspath(args.inventory_dir))
+  httpd = ThreadingHTTPServer((args.host, args.port), handler)
+  info(f"Inventory ingest listening on http://{args.host}:{args.port}/inventory")
+  info(f"Writing to {os.path.abspath(args.inventory_dir)}/")
+  info("Scouts: run spejder-report.sh on each booted box and point it here.")
+  info("Press Ctrl-C to stop when onboarding is done.")
+  try:
+    httpd.serve_forever()
+  except KeyboardInterrupt:
+    print()
+    ok("Ingest stopped.")
+  finally:
+    httpd.server_close()
+
+
+##############################################################################
+# onboard mode (plain-ANSI text UI)
+##############################################################################
+
+def load_inventory(inventory_dir):
+  """Return a sorted list of (mac, summary, classification) tuples."""
+  out = []
+  if not os.path.isdir(inventory_dir):
+    return out
+  for name in sorted(os.listdir(inventory_dir)):
+    if not name.endswith(".json"):
+      continue
+    path = os.path.join(inventory_dir, name)
+    try:
+      with open(path, encoding="utf-8") as fh:
+        facts = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+      notice(f"Skipping unreadable {name}")
+      continue
+    mac = name[:-5]
+    summ = summarise(facts)
+    out.append((mac, summ, classify(summ)))
+  return out
+
+
+def has_autodeploy(autodeploy_dir, mac):
+  return os.path.isfile(os.path.join(autodeploy_dir, f"{mac}.ipxe"))
+
+
+def print_node(idx, mac, summ, cls, autodeploy_dir):
+  key, reason = cls
+  deployed = has_autodeploy(autodeploy_dir, mac)
+  flag = f"{GR}[autodeploy set]{RS}" if deployed else ""
+  label = PROFILES[key][0] if key else "none"
+  disks = f"{summ['disk_count']}x ({human_tb(summ['disk_bytes'])})" \
+    if summ["disk_count"] else "none"
+  bmc = f"{GR}yes{RS}" if summ["bmc"] else "no"
+  print(f"{BO}{idx:>2}{RS}  {CY}{mac}{RS}  {flag}")
+  print(f"      {summ['vendor'] or '?'} {summ['product'] or ''}".rstrip())
+  print(f"      CPU: {summ['cpu'] or '?'}   NICs: {summ['nics']}   "
+        f"Disks: {disks}   BMC: {bmc}")
+  print(f"      {YL}Suggested:{RS} {label}  -  {reason}")
+  print()
+
+
+def ask(prompt_text):
+  try:
+    return input(f"{YL}{prompt_text}{RS} ").strip()
+  except EOFError:
+    return ""
+
+
+def choose_profile():
+  keys = list(PROFILES.keys())
+  print()
+  for i, k in enumerate(keys, 1):
+    print(f"  {BO}{i}{RS}) {PROFILES[k][0]}")
+  print(f"  {BO}0{RS}) cancel")
+  sel = ask("Profile:")
+  if not sel.isdigit():
+    return None
+  n = int(sel)
+  if n == 0 or n > len(keys):
+    return None
+  return keys[n - 1]
+
+
+def write_autodeploy(autodeploy_dir, mac, profile_key):
+  os.makedirs(autodeploy_dir, exist_ok=True)
+  dest = os.path.join(autodeploy_dir, f"{mac}.ipxe")
+  with open(dest, "w", encoding="utf-8") as fh:
+    fh.write(autodeploy_body(mac, profile_key))
+  ok(f"Wrote {dest}")
+  notice("That box will deploy on its NEXT PXE boot. Remove this file "
+         "(menu option R) once it is installed.")
+
+
+def remove_autodeploy(autodeploy_dir, mac):
+  dest = os.path.join(autodeploy_dir, f"{mac}.ipxe")
+  if os.path.isfile(dest):
+    os.remove(dest)
+    ok(f"Removed {dest} - box will fall through to the normal menu / local disk.")
+  else:
+    warn(f"No autodeploy file for {mac} to remove.")
+
+
+def cmd_onboard(args):
+  inventory_dir = os.path.abspath(args.inventory_dir)
+  autodeploy_dir = os.path.abspath(args.autodeploy_dir)
+  while True:
+    nodes = load_inventory(inventory_dir)
+    print()
+    print(f"{BO}=== Spejder onboarding ==={RS}")
+    print(f"inventory: {inventory_dir}")
+    print(f"autodeploy: {autodeploy_dir}")
+    print()
+    if not nodes:
+      warn("No inventory received yet. Run 'spejder-server serve' and report "
+           "from the scouts first.")
+    else:
+      for i, (mac, summ, cls) in enumerate(nodes, 1):
+        print_node(i, mac, summ, cls, autodeploy_dir)
+    print(f"{BO}C{RS}) create/replace an autodeploy file   "
+          f"{BO}P{RS}) print a stanza to screen")
+    print(f"{BO}R{RS}) remove an autodeploy file           "
+          f"{BO}Q{RS}) quit")
+    action = ask("Action:").lower()
+
+    if action == "q" or action == "":
+      ok("Done.")
+      return
+    if action in ("c", "p", "r"):
+      if not nodes:
+        warn("Nothing to act on yet.")
+        continue
+      sel = ask(f"Node number (1-{len(nodes)}):")
+      if not sel.isdigit() or not (1 <= int(sel) <= len(nodes)):
+        warn("Not a valid node number.")
+        continue
+      mac, summ, cls = nodes[int(sel) - 1]
+      if action == "r":
+        remove_autodeploy(autodeploy_dir, mac)
+        continue
+      profile = choose_profile()
+      if not profile:
+        notice("Cancelled.")
+        continue
+      if action == "c":
+        write_autodeploy(autodeploy_dir, mac, profile)
+      else:
+        print()
+        print(f"{CY}----- autodeploy/{mac}.ipxe -----{RS}")
+        print(autodeploy_body(mac, profile), end="")
+        print(f"{CY}--------------------------------{RS}")
+    else:
+      warn("Unknown action.")
+
+
+##############################################################################
+# Entry point
+##############################################################################
+
+def main():
+  here = os.path.dirname(os.path.abspath(__file__))
+  default_inventory = os.path.join(os.path.dirname(here), "inventory")
+
+  p = argparse.ArgumentParser(
+    description="Spejder ingest + onboarding applet (stdlib only).")
+  sub = p.add_subparsers(dest="mode", required=True)
+
+  s = sub.add_parser("serve", help="Receive inventory JSON over HTTP.")
+  s.add_argument("--host", default="0.0.0.0")
+  s.add_argument("--port", type=int, default=8080)
+  s.add_argument("--inventory-dir", default=default_inventory)
+  s.set_defaults(func=cmd_serve)
+
+  o = sub.add_parser("onboard", help="Classify received nodes and offer stanzas.")
+  o.add_argument("--inventory-dir", default=default_inventory)
+  o.add_argument("--autodeploy-dir", default=os.path.join(here, "autodeploy"),
+                 help="Boot web root's autodeploy/ directory (point this at "
+                      "bootstrap/web/autodeploy on the boot server).")
+  o.set_defaults(func=cmd_onboard)
+
+  args = p.parse_args()
+  args.func(args)
+
+
+if __name__ == "__main__":
+  main()

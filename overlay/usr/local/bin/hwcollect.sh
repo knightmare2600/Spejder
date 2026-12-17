@@ -186,5 +186,5 @@ ok "Inventory written to ${JSON_OUT}"
 # Cleanup
 ##############################################################################
 rm -rf "${HW_TMPDIR}"
-ok "Collection complete - run smbupload.sh to upload inventory"
+ok "Collection complete - run spejder-report.sh to report inventory"
 

@@ -14,9 +14,9 @@ No persistent storage. No installer. No nonsense.
 2. Waits for a routable network interface (rejects APIPA and loopback)
 3. Collects a comprehensive hardware inventory as a JSON file named by MAC address
 4. Drops to an autologin shell on tty1
-5. Operator runs `smbupload.sh`, enters credentials interactively, and uploads the inventory to a deployment share
+5. Operator runs `spejder-report.sh`, enters the applet's address, and reports the inventory over HTTP to `spejder-server` on the Ansible node
 
-Credentials are **never stored** — they exist only for the duration of the SMB mount and are wiped on exit, error, or signal via `trap`.
+The Ansible-node applet (`server/spejder-server`) receives each inventory, classifies the hardware, and offers to write a per-MAC iPXE autodeploy stanza into the boot server's `autodeploy/` directory — which the existing boot menu already chains before falling through to the interactive menu. Nothing is done to a machine without the operator choosing it.
 
 ---
 
@@ -77,10 +77,12 @@ Missing tools or absent hardware produce empty fields rather than aborting the r
 │   │       └── system/
 │   │           ├── getty@tty1.service.d/autologin.conf
 │   │           ├── hwcollect.service
-│   │           └── smbupload.service
+│   │           └── spejder-report.service
 │   └── usr/local/bin/
 │       ├── hwcollect.sh     # Hardware inventory collector
-│       └── smbupload.sh     # Interactive SMB uploader
+│       └── spejder-report.sh # Interactive HTTP reporter (posts to the applet)
+├── server/
+│   └── spejder-server       # Ansible-node applet: HTTP ingest + onboarding TUI
 ├── shared/
 │   └── locale.gen           # Single source of truth for locale generation
 │                            # (en_GB, da_DK, de_DE — everyone else can whistle)
@@ -183,17 +185,46 @@ systemctl status hwcollect.service
 ls /root/inventory/
 cat /root/inventory/<MAC>.json | jq .
 
-# Upload to deployment share:
-smbupload.sh
-# → prompts for username and password interactively
-# → mounts //192.168.x.10/DeployTools
-# → copies inventory JSON to DeployTools/inventory/
-# → unmounts and wipes credentials
+# Report to the onboarding applet:
+spejder-report.sh
+# → waits for hwcollect to finish
+# → prompts for the spejder-server host/IP (the Ansible node) and port
+# → probes /health, then POSTs each inventory JSON to /inventory
 ```
 
-The SMB deploy host is derived automatically from the default gateway subnet
-(last octet `.10`). Credentials are always entered interactively — they are never
-stored in files, environment variables, or logs beyond the lifetime of the mount.
+The scout's resolver is Cloudflare/Quad9 (`20-wired.network`), so internal names
+do not resolve on a booted scout — the operator enters the applet's IP directly.
+No credentials: this is a plain HTTP POST on the internal onboarding network.
+
+---
+
+## Onboarding (on the Ansible node)
+
+`server/spejder-server` is a stdlib-only Python 3 applet with two modes. Start it
+by hand when you are ready to onboard hardware.
+
+```bash
+# 1. Receive inventory from the booted scouts:
+server/spejder-server serve
+# → listens on 0.0.0.0:8080, writes each POST to inventory/<MAC>.json (gitignored)
+
+# 2. Classify and offer deployment (in another shell, or after Ctrl-C):
+server/spejder-server onboard --autodeploy-dir /path/to/bootstrap/web/autodeploy
+# → lists each discovered node with vendor, CPU, NICs, disks, BMC
+# → suggests a profile (Proxmox VE / PBS / pfSense) from the facts
+# → C: write autodeploy/<MAC>.ipxe   P: print the stanza   R: remove it
+```
+
+The boot menu (`bootstrap/web/menu.ipxe`) already chains
+`autodeploy/${mac:hexhyp}.ipxe` before falling through to the interactive menu,
+so a written file deploys that one box on its next PXE boot and no other. The
+stanzas reuse the existing per-OS installer entries verbatim — Spejder does not
+reimplement any installation path.
+
+**No autonomous handoff.** Writing and removing autodeploy files are both explicit
+operator actions. Remove a box's file once it is installed (option `R`) — a
+`klargoring` install boots with `no-reboot` and halts, so it will not loop, but
+leaving the file means it redeploys on the next PXE boot.
 
 ---
 

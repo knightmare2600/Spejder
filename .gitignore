@@ -21,3 +21,9 @@ sources/rootfs-apt-*/
 
 # Ignore loose debs in the repo root (downloaded during build)
 /*.deb
+
+# spejder-server runtime data - received scout inventory and generated iPXE
+# autodeploy stanzas. Operator onboarding artefacts, never committed.
+/inventory/
+/server/inventory/
+/server/autodeploy/

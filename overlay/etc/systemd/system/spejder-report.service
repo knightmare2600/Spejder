@@ -1,0 +1,22 @@
+[Unit]
+Description=Spejder HTTP Inventory Reporter
+# Version history:
+# 0.1.0 - Initial service. Replaces smbupload.service / the CIFS DeployTools path.
+#          Not enabled at build (operator-triggered): run spejder-report.sh from
+#          the autologin shell, or start this unit by hand, when onboarding.
+After=hwcollect.service getty@tty1.service
+Requires=hwcollect.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/spejder-report.sh
+StandardInput=tty
+TTYPath=/dev/tty1
+StandardOutput=tty
+StandardError=tty
+TTYVHangup=yes
+TTYVTDisallocate=no
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

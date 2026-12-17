@@ -15,6 +15,8 @@ name: (Step 01) Build Provisioning Runtime
 # 0.1.6 - Add LFS storage safety valve
 # 0.1.7 - Revert to zstd -3 (2MB decompression RAM vs 64MB at -19); Node24 compat; v2 cache keys; enable serial-getty@ttyS0;
 #          publish extracted kernel binary in release; sudo tee for manifest write
+# 0.1.8 - Replace smbupload.sh with spejder-report.sh in overlay permissions step (SMB/DeployTools path retired in
+#          favour of the HTTP spejder-server ingest applet)
 
 on:
   workflow_dispatch: {}
@@ -282,7 +284,7 @@ jobs:
       - name: Fix overlay permissions
         run: |
           sudo chmod +x rootfs/usr/local/bin/hwcollect.sh
-          sudo chmod +x rootfs/usr/local/bin/smbupload.sh
+          sudo chmod +x rootfs/usr/local/bin/spejder-report.sh
           sudo chmod +x rootfs/usr/local/bin/spejder-hostname.sh
           sudo chmod +x rootfs/usr/local/bin/spejder-keyboard.sh
           sudo chmod +x rootfs/etc/profile.d/spejder-keyboard.sh
