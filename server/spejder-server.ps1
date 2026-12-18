@@ -14,7 +14,7 @@
 #   serve     Receive hardware inventory JSON posted by booted Spejder scouts
 #             and drop each as inventory/<MAC>.json in the repo (gitignored).
 #
-#   onboard   Plain-ANSI text UI: list received inventory, classify each node,
+#   onboard   Coloured, framed text UI: list received inventory, classify each node,
 #             and OFFER to write (or print) a per-MAC iPXE autodeploy stanza
 #             into the boot web root's autodeploy/ directory, or remove one
 #             again when a box is finished.
@@ -43,6 +43,13 @@
 #          client's remote address now logs correctly.
 # 0.4.1 - Cosmetic: drop the stray trailing slash from the "Writing to" startup
 #          line so the displayed path is not mixed-separator on Windows.
+# 0.5.0 - Polish the text UI (no new modules; .NET BCL only). Colour is now
+#          auto-disabled when output is redirected or NO_COLOR is set. onboard
+#          gains a framed banner, a cleared-screen redraw with a persistent
+#          status line, a per-node status glyph, and single-keypress action
+#          selection (with a line-input fallback when stdin is redirected).
+#          serve gains a banner and a running received-counter. Logic,
+#          classification and iPXE stanzas unchanged.
 
 param(
   [Parameter(Position = 0)]
@@ -65,19 +72,97 @@ param(
 # matching hwcollect.sh / spejder-report.sh exactly.
 ##############################################################################
 $ESC = [char]27
-$CY = "$ESC[38;5;37m"   # Cyan   - information
-$GR = "$ESC[38;5;64m"   # Green  - success / ok
-$YL = "$ESC[38;5;136m"  # Yellow - warning / prompt
-$OR = "$ESC[38;5;166m"  # Orange - non-fatal notice
-$RD = "$ESC[38;5;160m"  # Red    - error / fatal
-$BO = "$ESC[1m"         # Bold
-$RS = "$ESC[0m"         # Reset
 
-function Write-Info   { param($m) Write-Host "$CY[INFO]$RS    $m" }
-function Write-Ok     { param($m) Write-Host "$GR[OK]$RS      $m" }
-function Write-Warn   { param($m) Write-Host "$YL[WARN]$RS    $m" }
-function Write-Notice { param($m) Write-Host "$OR[NOTICE]$RS  $m" }
-function Write-Err    { param($m) Write-Host "$RD[ERROR]$RS   $m" }
+# Colour is on unless output is redirected (a pipe/file) or NO_COLOR is set -
+# so logs captured to a file stay clean and the honour the NO_COLOR convention.
+$script:UseColor = $true
+try { if ([Console]::IsOutputRedirected) { $script:UseColor = $false } } catch { }
+if ($env:NO_COLOR) { $script:UseColor = $false }
+function Paint { param([string]$Seq) if ($script:UseColor) { $Seq } else { '' } }
+
+$CY = Paint "$ESC[38;5;37m"   # Cyan   - information
+$GR = Paint "$ESC[38;5;64m"   # Green  - success / ok
+$YL = Paint "$ESC[38;5;136m"  # Yellow - warning / prompt
+$OR = Paint "$ESC[38;5;166m"  # Orange - non-fatal notice
+$RD = Paint "$ESC[38;5;160m"  # Red    - error / fatal
+$BO = Paint "$ESC[1m"         # Bold
+$DM = Paint "$ESC[2m"         # Dim    - secondary text (paths, hints)
+$RS = Paint "$ESC[0m"         # Reset
+
+# Formatters return the coloured string; writers print it. Splitting the two
+# lets onboard stash a result in a status line and redraw it after a clear.
+function Fmt-Info   { param($m) "$CY[INFO]$RS    $m" }
+function Fmt-Ok     { param($m) "$GR[OK]$RS      $m" }
+function Fmt-Warn   { param($m) "$YL[WARN]$RS    $m" }
+function Fmt-Notice { param($m) "$OR[NOTICE]$RS  $m" }
+function Fmt-Err    { param($m) "$RD[ERROR]$RS   $m" }
+function Write-Info   { param($m) Write-Host (Fmt-Info   $m) }
+function Write-Ok     { param($m) Write-Host (Fmt-Ok     $m) }
+function Write-Warn   { param($m) Write-Host (Fmt-Warn   $m) }
+function Write-Notice { param($m) Write-Host (Fmt-Notice $m) }
+function Write-Err    { param($m) Write-Host (Fmt-Err    $m) }
+
+##############################################################################
+# Terminal / TUI helpers - BCL only, no modules and no raw-screen control.
+# Line input is kept for multi-character entry (node numbers, profiles); only
+# the single-choice action menu reads a keypress, and that falls back to a line
+# read when stdin is redirected or the host has no key reader.
+##############################################################################
+
+function Get-TuiWidth {
+  $w = 80
+  try { $cw = [Console]::WindowWidth; if ($cw -ge 40) { $w = $cw } } catch { }
+  if ($w -gt 100) { $w = 100 }
+  return $w
+}
+
+function Clear-Tui {
+  # Only clear a real screen; skip when redirected (would litter a captured log).
+  if (-not $script:UseColor) { return }
+  try { Write-Host -NoNewline "$ESC[2J$ESC[3J$ESC[H" } catch { }
+}
+
+function Write-Banner {
+  param([string]$Title)
+  $w = Get-TuiWidth
+  $inner = $w - 2
+  $pad = $inner - 1 - $Title.Length
+  if ($pad -lt 0) { $pad = 0 }
+  Write-Host ("$CY{0}$RS" -f ('┌' + ('─' * $inner) + '┐'))
+  Write-Host ("$CY│$RS $BO{0}$RS{1}$CY│$RS" -f $Title, (' ' * $pad))
+  Write-Host ("$CY{0}$RS" -f ('└' + ('─' * $inner) + '┘'))
+}
+
+function Write-Rule {
+  Write-Host ("$DM{0}$RS" -f ('─' * (Get-TuiWidth)))
+}
+
+function Read-MenuKey {
+  # Single keypress for a one-of-N menu. Falls back to a line read when stdin is
+  # redirected or ReadKey is unavailable. Returns the lowercased character, or
+  # '' for Enter (treated as quit by the caller).
+  param([string]$Prompt, [string[]]$Valid)
+  $canKey = $true
+  try { if ([Console]::IsInputRedirected) { $canKey = $false } } catch { $canKey = $false }
+  Write-Host -NoNewline "$YL$Prompt$RS "
+  if ($canKey) {
+    try {
+      while ($true) {
+        $k = [Console]::ReadKey($true)
+        if ($k.Key -eq 'Enter') { Write-Host ''; return '' }
+        $ch = ([string]$k.KeyChar).ToLower()
+        if ($Valid -contains $ch) { Write-Host $ch; return $ch }
+        # ignore any other key
+      }
+    }
+    catch {
+      # no console key reader - fall through to a line read
+    }
+  }
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { return 'q' }
+  return $line.Trim().ToLower()
+}
 
 ##############################################################################
 # Defaults that depend on the script location
@@ -434,7 +519,9 @@ function Invoke-ServeClient {
 
   Send-HttpResponse $stream 200 'OK' "stored $mac.json"
   $hostName = if ($facts.hostname) { $facts.hostname } else { '?' }
-  Write-Ok "Received inventory from $remote -> $mac.json  (hostname: $hostName)"
+  $script:Received++
+  $stamp = (Get-Date).ToString('HH:mm:ss')
+  Write-Ok ("$DM{0}$RS  #{1}  from {2} -> {3}  (hostname: {4})" -f $stamp, $script:Received, $remote, "$mac.json", $hostName)
 }
 
 function Get-LocalIPv4Map {
@@ -470,6 +557,7 @@ function Invoke-Serve {
   }
 
   $iface = $local[$ListenIP]
+  $script:Received = 0
   New-Item -ItemType Directory -Path $InventoryDir -Force | Out-Null
 
   # Plain TCP socket - deliberately NOT HttpListener, which routes through the
@@ -487,10 +575,14 @@ function Invoke-Serve {
     return
   }
 
-  Write-Info "Inventory ingest listening on http://${ListenIP}:$Port/inventory  (interface: $iface)"
-  Write-Info "Writing to $InventoryDir"
+  Clear-Tui
+  Write-Banner 'SPEJDER INGEST'
+  Write-Host ''
+  Write-Info "Listening on $BO`http://${ListenIP}:$Port/inventory$RS  ($DM`interface: $iface$RS)"
+  Write-Info "Writing to  $DM$InventoryDir$RS"
   Write-Info 'Scouts: run spejder-report.sh on each booted box and point it here.'
   Write-Info 'Press Ctrl-C to stop when onboarding is done.'
+  Write-Rule
 
   try {
     while ($true) {
@@ -522,24 +614,28 @@ function Invoke-Serve {
 
 function Get-Inventory {
   param([string]$Dir)
-  $nodes = @()
-  if (-not (Test-Path $Dir)) { return , $nodes }
-  Get-ChildItem -LiteralPath $Dir -Filter '*.json' | Sort-Object Name | ForEach-Object {
+  if (-not (Test-Path -LiteralPath $Dir)) { return @() }
+  $files = @(Get-ChildItem -LiteralPath $Dir -Filter '*.json' | Sort-Object Name)
+  # A foreach KEYWORD loop shares this function's scope, so the emitted objects
+  # are collected correctly. (ForEach-Object runs its block in a child scope,
+  # where "$nodes += ..." does not accumulate into the caller - which silently
+  # merged every file into one array-valued node.)
+  $nodes = foreach ($f in $files) {
     try {
-      $facts = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
+      $facts = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
     }
     catch {
-      Write-Notice "Skipping unreadable $($_.Name)"
-      return
+      Write-Notice "Skipping unreadable $($f.Name)"
+      continue
     }
     $summ = Get-Summary $facts
-    $nodes += [pscustomobject]@{
-      Mac     = $_.BaseName
+    [pscustomobject]@{
+      Mac     = $f.BaseName
       Summary = $summ
       Class   = (Get-Classification $summ)
     }
   }
-  return , $nodes
+  return @($nodes)
 }
 
 function Test-Autodeploy {
@@ -556,42 +652,50 @@ function Show-Node {
   param([int]$Index, $Node)
   $s = $Node.Summary
   $cls = $Node.Class
-  $flag = if (Test-Autodeploy $Node.Mac) { "$GR[autodeploy set]$RS" } else { '' }
+  $set = Test-Autodeploy $Node.Mac
+  # Status glyph: green = armed, cyan = a profile is suggested, dim = no match.
+  $dot = if ($set) { "$GR●$RS" } elseif ($cls.Key) { "$CY●$RS" } else { "$DM●$RS" }
+  $flag = if ($set) { "   $GR[autodeploy set]$RS" } else { '' }
   $label = if ($cls.Key) { $script:ProfileLabels[$cls.Key] } else { 'none' }
   $disks = if ($s.DiskCount) { "$($s.DiskCount)x ($(Format-Capacity $s.DiskBytes))" } else { 'none' }
-  $bmc = if ($s.Bmc) { "${GR}yes${RS}" } else { 'no' }
+  $bmc = if ($s.Bmc) { "${GR}yes${RS}" } else { "${DM}no${RS}" }
   $cpu = if ($s.Cpu) { $s.Cpu } else { '?' }
   $vendor = if ($s.Vendor) { $s.Vendor } else { '?' }
 
-  Write-Host ("{0}{1,2}{2}  {3}{4}{5}  {6}" -f $BO, $Index, $RS, $CY, $Node.Mac, $RS, $flag)
-  Write-Host ("      {0} {1}" -f $vendor, $s.Product).TrimEnd()
-  Write-Host ("      CPU: {0}   NICs: {1}   Disks: {2}   BMC: {3}" -f $cpu, $s.Nics, $disks, $bmc)
-  Write-Host ("      ${YL}Suggested:${RS} {0}  -  {1}" -f $label, $cls.Reason)
+  Write-Host (" {0}  {1}{2,2}{3}  {4}{5}{6}{7}" -f $dot, $BO, $Index, $RS, $CY, $Node.Mac, $RS, $flag)
+  Write-Host ("       {0} {1}" -f $vendor, $s.Product).TrimEnd()
+  Write-Host ("       CPU: {0}   NICs: {1}   Disks: {2}   BMC: {3}" -f $cpu, $s.Nics, $disks, $bmc)
+  Write-Host ("       {0}→ Suggested:{1} {2}  {3}— {4}{5}" -f $YL, $RS, $label, $DM, $cls.Reason, $RS)
   Write-Host ''
 }
 
 function Select-Profile {
   $keys = @($script:ProfileLabels.Keys)
   Write-Host ''
+  Write-Host "$BO  Choose a profile:$RS"
   for ($i = 0; $i -lt $keys.Count; $i++) {
-    Write-Host ("  {0}{1}{2}) {3}" -f $BO, ($i + 1), $RS, $script:ProfileLabels[$keys[$i]])
+    Write-Host ("    {0}{1}{2}) {3}" -f "$BO$CY", ($i + 1), $RS, $script:ProfileLabels[$keys[$i]])
   }
-  Write-Host ("  {0}0{1}) cancel" -f $BO, $RS)
-  $sel = Ask 'Profile'
+  Write-Host ("    {0}0{1}) cancel" -f "$BO$CY", $RS)
+  $sel = Ask '  Profile'
   if ($sel -notmatch '^\d+$') { return $null }
   $n = [int]$sel
   if ($n -eq 0 -or $n -gt $keys.Count) { return $null }
   return $keys[$n - 1]
 }
 
+# Write-/Remove- return the status line(s) for onboard to stash and redraw,
+# rather than printing directly (a clear would otherwise wipe the result).
 function Write-AutodeployFile {
   param([string]$Mac, [string]$Key)
   New-Item -ItemType Directory -Path $AutodeployDir -Force | Out-Null
   $dest = Join-Path $AutodeployDir "$Mac.ipxe"
   # utf8NoBOM is mandatory: a BOM before '#!ipxe' breaks iPXE script parsing.
   Set-Content -LiteralPath $dest -Value (Get-AutodeployBody $Mac $Key) -Encoding utf8NoBOM -NoNewline
-  Write-Ok "Wrote $dest"
-  Write-Notice 'That box will deploy on its NEXT PXE boot. Remove this file (option R) once it is installed.'
+  return @(
+    (Fmt-Ok "Wrote $dest"),
+    (Fmt-Notice 'That box will deploy on its NEXT PXE boot. Remove it (option R) once it is installed.')
+  )
 }
 
 function Remove-AutodeployFile {
@@ -599,72 +703,84 @@ function Remove-AutodeployFile {
   $dest = Join-Path $AutodeployDir "$Mac.ipxe"
   if (Test-Path -LiteralPath $dest) {
     Remove-Item -LiteralPath $dest
-    Write-Ok "Removed $dest - box will fall through to the normal menu / local disk."
+    return @((Fmt-Ok "Removed $dest - box will fall through to the normal menu / local disk."))
   }
-  else {
-    Write-Warn "No autodeploy file for $Mac to remove."
-  }
+  return @((Fmt-Warn "No autodeploy file for $Mac to remove."))
 }
 
 function Invoke-Onboard {
+  $status = @()    # result line(s) from the previous action, shown after redraw
   while ($true) {
     $nodes = @(Get-Inventory $InventoryDir)
-    Write-Host ''
-    Write-Host "$BO=== Spejder onboarding ===$RS"
-    Write-Host "inventory: $InventoryDir"
-    Write-Host "autodeploy: $AutodeployDir"
+    Clear-Tui
+    Write-Banner 'SPEJDER ONBOARDING'
+    Write-Host ("$DM inventory : {0}$RS" -f $InventoryDir)
+    Write-Host ("$DM autodeploy: {0}$RS" -f $AutodeployDir)
     Write-Host ''
     if ($nodes.Count -eq 0) {
-      Write-Warn "No inventory received yet. Run 'spejder-server.ps1 serve' and report from the scouts first."
+      Write-Warn "No inventory received yet - run 'spejder-server.ps1 serve' and report from the scouts first."
+      Write-Host ''
     }
     else {
       for ($i = 0; $i -lt $nodes.Count; $i++) {
         Show-Node ($i + 1) $nodes[$i]
       }
     }
-    Write-Host ("{0}C{1}) create/replace an autodeploy file   {0}P{1}) print a stanza to screen" -f $BO, $RS)
-    Write-Host ("{0}R{1}) remove an autodeploy file           {0}Q{1}) quit" -f $BO, $RS)
-    $action = (Ask 'Action').ToLower()
+    Write-Rule
+    Write-Host (" {0}[C]{1} create/replace    {0}[P]{1} print stanza    {0}[R]{1} remove    {0}[Q]{1} quit" -f "$BO$CY", $RS)
+    Write-Rule
+    if ($status.Count) {
+      Write-Host ''
+      foreach ($line in $status) { Write-Host $line }
+    }
+    $status = @()
+    Write-Host ''
+    $action = Read-MenuKey 'Action' @('c', 'p', 'r', 'q')
 
     if ($action -eq 'q' -or $action -eq '') {
+      Write-Host ''
       Write-Ok 'Done.'
       return
     }
     if ($action -notin @('c', 'p', 'r')) {
-      Write-Warn 'Unknown action.'
+      $status = @((Fmt-Warn 'Unknown action.'))
       continue
     }
     if ($nodes.Count -eq 0) {
-      Write-Warn 'Nothing to act on yet.'
+      $status = @((Fmt-Warn 'Nothing to act on yet.'))
       continue
     }
 
     $sel = Ask ("Node number (1-{0})" -f $nodes.Count)
     if ($sel -notmatch '^\d+$' -or [int]$sel -lt 1 -or [int]$sel -gt $nodes.Count) {
-      Write-Warn 'Not a valid node number.'
+      $status = @((Fmt-Warn 'Not a valid node number.'))
       continue
     }
     $node = $nodes[[int]$sel - 1]
 
     if ($action -eq 'r') {
-      Remove-AutodeployFile $node.Mac
+      $status = @(Remove-AutodeployFile $node.Mac)
       continue
     }
 
     $profile = Select-Profile
     if (-not $profile) {
-      Write-Notice 'Cancelled.'
+      $status = @((Fmt-Notice 'Cancelled.'))
       continue
     }
 
     if ($action -eq 'c') {
-      Write-AutodeployFile $node.Mac $profile
+      $status = @(Write-AutodeployFile $node.Mac $profile)
     }
     else {
+      # Print to screen and pause, so the stanza survives the next redraw.
       Write-Host ''
-      Write-Host "$CY----- autodeploy/$($node.Mac).ipxe -----$RS"
-      Write-Host (Get-AutodeployBody $node.Mac $profile) -NoNewline
-      Write-Host "$CY--------------------------------$RS"
+      Write-Rule
+      Write-Host ("$CY  autodeploy/{0}.ipxe$RS" -f $node.Mac)
+      Write-Rule
+      Write-Host (Get-AutodeployBody $node.Mac $profile)
+      Write-Rule
+      [void](Ask 'Press Enter to continue')
     }
   }
 }
