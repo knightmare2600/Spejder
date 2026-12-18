@@ -50,6 +50,13 @@
 #          selection (with a line-input fallback when stdin is redirected).
 #          serve gains a banner and a running received-counter. Logic,
 #          classification and iPXE stanzas unchanged.
+#          Also fixed a pre-existing multi-node bug: Get-Inventory accumulated
+#          with "+=" inside a ForEach-Object child scope, merging every file
+#          into one array-valued node; rewritten with a foreach keyword loop.
+# 0.6.0 - onboard: arrow-key (and j/k) navigation of the node list, with the
+#          action keys acting on the highlighted node. Keys are case-insensitive
+#          (c == C). A redirected / non-interactive stdin falls back to the
+#          type-the-number flow. Action handling is shared between both paths.
 
 param(
   [Parameter(Position = 0)]
@@ -87,6 +94,7 @@ $OR = Paint "$ESC[38;5;166m"  # Orange - non-fatal notice
 $RD = Paint "$ESC[38;5;160m"  # Red    - error / fatal
 $BO = Paint "$ESC[1m"         # Bold
 $DM = Paint "$ESC[2m"         # Dim    - secondary text (paths, hints)
+$RV = Paint "$ESC[7m"         # Reverse - the selected row in the node list
 $RS = Paint "$ESC[0m"         # Reset
 
 # Formatters return the coloured string; writers print it. Splitting the two
@@ -118,7 +126,9 @@ function Get-TuiWidth {
 
 function Clear-Tui {
   # Only clear a real screen; skip when redirected (would litter a captured log).
-  if (-not $script:UseColor) { return }
+  $redir = $true
+  try { $redir = [Console]::IsOutputRedirected } catch { }
+  if ($redir) { return }
   try { Write-Host -NoNewline "$ESC[2J$ESC[3J$ESC[H" } catch { }
 }
 
@@ -649,7 +659,7 @@ function Ask {
 }
 
 function Show-Node {
-  param([int]$Index, $Node)
+  param([int]$Index, $Node, [bool]$Selected)
   $s = $Node.Summary
   $cls = $Node.Class
   $set = Test-Autodeploy $Node.Mac
@@ -662,10 +672,18 @@ function Show-Node {
   $cpu = if ($s.Cpu) { $s.Cpu } else { '?' }
   $vendor = if ($s.Vendor) { $s.Vendor } else { '?' }
 
-  Write-Host (" {0}  {1}{2,2}{3}  {4}{5}{6}{7}" -f $dot, $BO, $Index, $RS, $CY, $Node.Mac, $RS, $flag)
-  Write-Host ("       {0} {1}" -f $vendor, $s.Product).TrimEnd()
-  Write-Host ("       CPU: {0}   NICs: {1}   Disks: {2}   BMC: {3}" -f $cpu, $s.Nics, $disks, $bmc)
-  Write-Host ("       {0}→ Suggested:{1} {2}  {3}— {4}{5}" -f $YL, $RS, $label, $DM, $cls.Reason, $RS)
+  # The selected row gets a ▸ marker and a reverse-video MAC so it reads at a
+  # glance; unselected rows are indented to line up under it.
+  if ($Selected) {
+    $head = "$BO▸$RS $dot  $BO{0,2}$RS  $RV {1} $RS$flag"
+  }
+  else {
+    $head = "  $dot  $BO{0,2}$RS  $CY{1}$RS$flag"
+  }
+  Write-Host ($head -f $Index, $Node.Mac)
+  Write-Host ("        {0} {1}" -f $vendor, $s.Product).TrimEnd()
+  Write-Host ("        CPU: {0}   NICs: {1}   Disks: {2}   BMC: {3}" -f $cpu, $s.Nics, $disks, $bmc)
+  Write-Host ("        {0}→ Suggested:{1} {2}  {3}— {4}{5}" -f $YL, $RS, $label, $DM, $cls.Reason, $RS)
   Write-Host ''
 }
 
@@ -708,81 +726,123 @@ function Remove-AutodeployFile {
   return @((Fmt-Warn "No autodeploy file for $Mac to remove."))
 }
 
-function Invoke-Onboard {
-  $status = @()    # result line(s) from the previous action, shown after redraw
+function Read-NavKey {
+  # One keystroke for the interactive node list, mapped to a token:
+  # up / down / c / p / r / q. Arrow keys are decoded by .NET's console driver
+  # on every platform; j/k mirror them; Esc maps to q. All letters are taken
+  # lowercased, so 'c' and 'C' are the same. Any other key returns '' (ignored).
+  $k = [Console]::ReadKey($true)
+  switch ($k.Key) {
+    'UpArrow'   { return 'up' }
+    'DownArrow' { return 'down' }
+    'Escape'    { return 'q' }
+    default {
+      $ch = ([string]$k.KeyChar).ToLower()
+      if ($ch -eq 'k') { return 'up' }
+      if ($ch -eq 'j') { return 'down' }
+      if (@('c', 'p', 'r', 'q') -contains $ch) { return $ch }
+      return ''
+    }
+  }
+}
+
+function Invoke-NodeAction {
+  # Run action c/p/r against one node; return status line(s) for the redraw.
+  param([string]$Action, $Node)
+  if ($Action -eq 'r') { return @(Remove-AutodeployFile $Node.Mac) }
+  $profile = Select-Profile
+  if (-not $profile) { return @((Fmt-Notice 'Cancelled.')) }
+  if ($Action -eq 'c') { return @(Write-AutodeployFile $Node.Mac $profile) }
+  # print: show the stanza and pause so it survives the next redraw
+  Write-Host ''
+  Write-Rule
+  Write-Host ("$CY  autodeploy/{0}.ipxe$RS" -f $Node.Mac)
+  Write-Rule
+  Write-Host (Get-AutodeployBody $Node.Mac $profile)
+  Write-Rule
+  [void](Ask 'Press Enter to continue')
+  return @()
+}
+
+function Show-OnboardHeader {
+  param($Nodes, [int]$Cursor, [string[]]$Status, [string]$Hint)
+  Clear-Tui
+  Write-Banner 'SPEJDER ONBOARDING'
+  Write-Host ("$DM inventory : {0}$RS" -f $InventoryDir)
+  Write-Host ("$DM autodeploy: {0}$RS" -f $AutodeployDir)
+  Write-Host ''
+  if ($Nodes.Count -eq 0) {
+    Write-Warn "No inventory received yet - run 'spejder-server.ps1 serve' and report from the scouts first."
+    Write-Host ''
+  }
+  else {
+    for ($i = 0; $i -lt $Nodes.Count; $i++) {
+      Show-Node ($i + 1) $Nodes[$i] ($i -eq $Cursor)
+    }
+  }
+  Write-Rule
+  Write-Host $Hint
+  Write-Rule
+  if ($Status.Count) {
+    Write-Host ''
+    foreach ($line in $Status) { Write-Host $line }
+  }
+  Write-Host ''
+}
+
+function Invoke-OnboardInteractive {
+  # Arrow-key (or j/k) navigation of the node list; the action keys act on the
+  # highlighted node. Used when a real console key reader is available.
+  $cursor = 0
+  $status = @()
+  $hint = (" {0}↑/↓{1} move    {0}C{1} create    {0}P{1} print    {0}R{1} remove    {0}Q{1} quit" -f "$BO$CY", $RS)
   while ($true) {
     $nodes = @(Get-Inventory $InventoryDir)
-    Clear-Tui
-    Write-Banner 'SPEJDER ONBOARDING'
-    Write-Host ("$DM inventory : {0}$RS" -f $InventoryDir)
-    Write-Host ("$DM autodeploy: {0}$RS" -f $AutodeployDir)
-    Write-Host ''
-    if ($nodes.Count -eq 0) {
-      Write-Warn "No inventory received yet - run 'spejder-server.ps1 serve' and report from the scouts first."
-      Write-Host ''
-    }
-    else {
-      for ($i = 0; $i -lt $nodes.Count; $i++) {
-        Show-Node ($i + 1) $nodes[$i]
-      }
-    }
-    Write-Rule
-    Write-Host (" {0}[C]{1} create/replace    {0}[P]{1} print stanza    {0}[R]{1} remove    {0}[Q]{1} quit" -f "$BO$CY", $RS)
-    Write-Rule
-    if ($status.Count) {
-      Write-Host ''
-      foreach ($line in $status) { Write-Host $line }
-    }
+    if ($nodes.Count -eq 0) { $cursor = 0 }
+    elseif ($cursor -ge $nodes.Count) { $cursor = $nodes.Count - 1 }
+    elseif ($cursor -lt 0) { $cursor = 0 }
+    Show-OnboardHeader -Nodes $nodes -Cursor $cursor -Status $status -Hint $hint
     $status = @()
-    Write-Host ''
+    $key = Read-NavKey
+    switch ($key) {
+      'up'   { if ($nodes.Count) { $cursor = ($cursor - 1 + $nodes.Count) % $nodes.Count } }
+      'down' { if ($nodes.Count) { $cursor = ($cursor + 1) % $nodes.Count } }
+      'q'    { Write-Host ''; Write-Ok 'Done.'; return }
+      { @('c', 'p', 'r') -contains $_ } {
+        if ($nodes.Count) { $status = @(Invoke-NodeAction $key $nodes[$cursor]) }
+        else { $status = @((Fmt-Warn 'Nothing to act on yet.')) }
+      }
+      default { }
+    }
+  }
+}
+
+function Invoke-OnboardLineInput {
+  # Fallback for a redirected / non-interactive stdin: type an action key, then
+  # a node number. Keys are case-insensitive (Read-MenuKey lowercases them).
+  $status = @()
+  $hint = (" {0}[C]{1} create/replace    {0}[P]{1} print stanza    {0}[R]{1} remove    {0}[Q]{1} quit" -f "$BO$CY", $RS)
+  while ($true) {
+    $nodes = @(Get-Inventory $InventoryDir)
+    Show-OnboardHeader -Nodes $nodes -Cursor -1 -Status $status -Hint $hint
+    $status = @()
     $action = Read-MenuKey 'Action' @('c', 'p', 'r', 'q')
-
-    if ($action -eq 'q' -or $action -eq '') {
-      Write-Host ''
-      Write-Ok 'Done.'
-      return
-    }
-    if ($action -notin @('c', 'p', 'r')) {
-      $status = @((Fmt-Warn 'Unknown action.'))
-      continue
-    }
-    if ($nodes.Count -eq 0) {
-      $status = @((Fmt-Warn 'Nothing to act on yet.'))
-      continue
-    }
-
+    if ($action -eq 'q' -or $action -eq '') { Write-Host ''; Write-Ok 'Done.'; return }
+    if ($action -notin @('c', 'p', 'r')) { $status = @((Fmt-Warn 'Unknown action.')); continue }
+    if ($nodes.Count -eq 0) { $status = @((Fmt-Warn 'Nothing to act on yet.')); continue }
     $sel = Ask ("Node number (1-{0})" -f $nodes.Count)
     if ($sel -notmatch '^\d+$' -or [int]$sel -lt 1 -or [int]$sel -gt $nodes.Count) {
       $status = @((Fmt-Warn 'Not a valid node number.'))
       continue
     }
-    $node = $nodes[[int]$sel - 1]
-
-    if ($action -eq 'r') {
-      $status = @(Remove-AutodeployFile $node.Mac)
-      continue
-    }
-
-    $profile = Select-Profile
-    if (-not $profile) {
-      $status = @((Fmt-Notice 'Cancelled.'))
-      continue
-    }
-
-    if ($action -eq 'c') {
-      $status = @(Write-AutodeployFile $node.Mac $profile)
-    }
-    else {
-      # Print to screen and pause, so the stanza survives the next redraw.
-      Write-Host ''
-      Write-Rule
-      Write-Host ("$CY  autodeploy/{0}.ipxe$RS" -f $node.Mac)
-      Write-Rule
-      Write-Host (Get-AutodeployBody $node.Mac $profile)
-      Write-Rule
-      [void](Ask 'Press Enter to continue')
-    }
+    $status = @(Invoke-NodeAction $action $nodes[[int]$sel - 1])
   }
+}
+
+function Invoke-Onboard {
+  $canKeys = $false
+  try { $canKeys = (-not [Console]::IsInputRedirected) } catch { $canKeys = $false }
+  if ($canKeys) { Invoke-OnboardInteractive } else { Invoke-OnboardLineInput }
 }
 
 ##############################################################################
