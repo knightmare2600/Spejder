@@ -5,6 +5,9 @@
 # 0.2.0 - Renamed TMPDIR to HW_TMPDIR to avoid overriding system variable
 #          Added network readiness wait with colourblind-safe solarized dark output
 #          Added colourblind-safe status output throughout
+# 0.3.0 - Capture total RAM from /proc/meminfo MemTotal as a clean numeric field
+#          (memory_total_kib). dmidecode already carries the memory devices, but
+#          MemTotal is the memory the OS actually sees and is simpler to consume.
 set -euo pipefail
 
 # Solarized dark palette - chosen for deuteranopes (red/green colourblind)
@@ -128,6 +131,15 @@ cat /proc/mdstat > "${HW_TMPDIR}/mdstat.txt" 2>/dev/null \
   && ok "RAID status collected" \
   || nonfatal "mdstat unavailable"
 
+info "Collecting memory size..."
+MEM_TOTAL_KIB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo "")"
+if [ -n "${MEM_TOTAL_KIB}" ]; then
+  ok "Memory size collected (${MEM_TOTAL_KIB} KiB)"
+else
+  nonfatal "MemTotal unavailable from /proc/meminfo"
+fi
+: "${MEM_TOTAL_KIB:=0}"
+
 info "Collecting SMART data..."
 for dev in /dev/sd? /dev/nvme?; do
   [ -e "${dev}" ] || continue
@@ -154,6 +166,7 @@ jq -n \
   --arg kernel      "$(uname -a)" \
   --arg mac         "${MAC}" \
   --arg ip          "${IPADDR}" \
+  --arg memkib      "${MEM_TOTAL_KIB}" \
   --slurpfile network        "${HW_TMPDIR}/network.json" \
   --slurpfile blockdevices   "${HW_TMPDIR}/blockdevices.json" \
   --rawfile   lspci          "${HW_TMPDIR}/lspci.txt" \
@@ -168,6 +181,7 @@ jq -n \
     kernel:       $kernel,
     primary_mac:  $mac,
     primary_ip:   $ip,
+    memory_total_kib: ($memkib | tonumber? // 0),
     network:      $network[0],
     blockdevices: $blockdevices[0],
     lspci:        $lspci,

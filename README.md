@@ -218,7 +218,7 @@ pwsh server/spejder-server.ps1 serve -ListenIP 192.168.139.20
 
 # 2. Classify and offer deployment (in another shell, or after Ctrl-C):
 pwsh server/spejder-server.ps1 onboard -AutodeployDir /path/to/bootstrap/web/autodeploy
-# → lists each discovered node with vendor, CPU, NICs, disks, BMC
+# → lists each discovered node with vendor, CPU, RAM, NICs, disks, BMC
 # → suggests a profile (Proxmox VE / PBS / pfSense) from the facts
 # → C: write autodeploy/<MAC>.ipxe   P: print the stanza   R: remove it
 ```

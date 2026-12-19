@@ -57,6 +57,10 @@
 #          action keys acting on the highlighted node. Keys are case-insensitive
 #          (c == C). A redirected / non-interactive stdin falls back to the
 #          type-the-number flow. Action handling is shared between both paths.
+# 0.7.0 - Show RAM in each node card. Read from the memory_total_kib field
+#          (hwcollect >= 0.3.0), falling back to summing dmidecode memory
+#          devices for older inventory. Display only - the classification
+#          heuristic is deliberately unchanged and does not consider RAM.
 
 param(
   [Parameter(Position = 0)]
@@ -306,6 +310,36 @@ function Get-DmiField {
   return ''
 }
 
+function Get-DmiMemoryBytes {
+  # Fallback RAM source: sum the installed "Memory Device" sizes in a dmidecode
+  # dump. Used only when the clean memory_total_kib field is absent (older
+  # inventory collected before hwcollect 0.3.0). "No Module Installed" slots do
+  # not match the digits pattern and are skipped.
+  param([string]$Text)
+  if (-not $Text) { return [long]0 }
+  $total = [long]0
+  $inMem = $false
+  foreach ($line in ($Text -split "`n")) {
+    if ($line -and ($line -notmatch '^[\t ]')) {
+      $inMem = ($line.Trim() -ieq 'Memory Device')
+      continue
+    }
+    if ($inMem) {
+      $s = $line.Trim()
+      if ($s -match '^(?i)Size:\s*(\d+)\s*(KB|MB|GB|TB)\b') {
+        $n = [double]$Matches[1]
+        switch ($Matches[2].ToUpper()) {
+          'KB' { $total += [long]($n * 1KB) }
+          'MB' { $total += [long]($n * 1MB) }
+          'GB' { $total += [long]($n * 1GB) }
+          'TB' { $total += [long]($n * 1TB) }
+        }
+      }
+    }
+  }
+  return $total
+}
+
 function Get-NicCount {
   param($Facts)
   $net = $Facts.network
@@ -363,6 +397,15 @@ function Get-Summary {
   param($Facts)
   $dmi = [string]$Facts.dmidecode
   $disk = Get-DiskSummary $Facts
+  # RAM: prefer the clean memory_total_kib field (hwcollect >= 0.3.0); fall back
+  # to summing dmidecode memory devices for inventory collected before that.
+  $memKib = $Facts.memory_total_kib
+  if ($null -ne $memKib -and ([double]$memKib) -gt 0) {
+    $memBytes = [long]([double]$memKib * 1KB)
+  }
+  else {
+    $memBytes = Get-DmiMemoryBytes $dmi
+  }
   return [pscustomobject]@{
     Hostname  = [string]$Facts.hostname
     Mac       = [string]$Facts.primary_mac
@@ -375,6 +418,7 @@ function Get-Summary {
     Nics      = Get-NicCount $Facts
     DiskCount = $disk.Count
     DiskBytes = $disk.Bytes
+    MemBytes  = $memBytes
   }
 }
 
@@ -668,6 +712,7 @@ function Show-Node {
   $flag = if ($set) { "   $GR[autodeploy set]$RS" } else { '' }
   $label = if ($cls.Key) { $script:ProfileLabels[$cls.Key] } else { 'none' }
   $disks = if ($s.DiskCount) { "$($s.DiskCount)x ($(Format-Capacity $s.DiskBytes))" } else { 'none' }
+  $ram = if ($s.MemBytes -gt 0) { Format-Capacity $s.MemBytes } else { '?' }
   $bmc = if ($s.Bmc) { "${GR}yes${RS}" } else { "${DM}no${RS}" }
   $cpu = if ($s.Cpu) { $s.Cpu } else { '?' }
   $vendor = if ($s.Vendor) { $s.Vendor } else { '?' }
@@ -682,7 +727,7 @@ function Show-Node {
   }
   Write-Host ($head -f $Index, $Node.Mac)
   Write-Host ("        {0} {1}" -f $vendor, $s.Product).TrimEnd()
-  Write-Host ("        CPU: {0}   NICs: {1}   Disks: {2}   BMC: {3}" -f $cpu, $s.Nics, $disks, $bmc)
+  Write-Host ("        CPU: {0}   RAM: {1}   NICs: {2}   Disks: {3}   BMC: {4}" -f $cpu, $ram, $s.Nics, $disks, $bmc)
   Write-Host ("        {0}→ Suggested:{1} {2}  {3}— {4}{5}" -f $YL, $RS, $label, $DM, $cls.Reason, $RS)
   Write-Host ''
 }
