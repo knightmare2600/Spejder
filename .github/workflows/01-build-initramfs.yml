@@ -20,6 +20,10 @@ name: (Step 01) Build Provisioning Runtime
 # 0.1.9 - Stop statically enabling serial-getty@ttyS0 (systemd-getty-generator starts it from console=ttyS0 on real
 #          serial boxes); gate the getty on real UART hardware via spejder-serial-present ExecCondition so a VM with
 #          no serial port no longer respawns agetty on a dead /dev/ttyS0; chmod +x the new detector
+# 0.1.10 - Make the release traceable: the tag now carries the build number (v<ver>-build.<run_number>) instead of a
+#          fixed v0.1.7 that every dispatch overwrote, and the release name/body record the commit SHA and run. The
+#          newest build is flagged latest. Runtime RELEASE_VERSION bumped 0.1.7 -> 0.1.8 (serial-getty fix, RAM
+#          capture, HTTP report path). Asset filenames stay unversioned - menu.ipxe/discovery.ipxe fetch fixed names.
 
 on:
   workflow_dispatch: {}
@@ -29,7 +33,9 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  RELEASE_VERSION: 0.1.7
+  # Semantic runtime version; the build number (github.run_number) is appended
+  # to the tag at publish time for traceability. Bump this on a real change.
+  RELEASE_VERSION: 0.1.8
 
 jobs:
 
@@ -513,7 +519,14 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.RELEASE_VERSION }}
+          tag_name: v${{ env.RELEASE_VERSION }}-build.${{ github.run_number }}
+          name: Spejder runtime v${{ env.RELEASE_VERSION }} (build ${{ github.run_number }})
+          body: |
+            Spejder provisioning runtime v${{ env.RELEASE_VERSION }}
+            Build number: ${{ github.run_number }} (run ${{ github.run_id }})
+            Commit:       ${{ github.sha }}
+            Ref:          ${{ github.ref_name }}
+          make_latest: true
           files: |
             spejder/${{ matrix.ipxe_arch }}/initramfs-${{ matrix.ipxe_arch }}.cpio.zst
             spejder/${{ matrix.ipxe_arch }}/linux-${{ matrix.ipxe_arch }}
